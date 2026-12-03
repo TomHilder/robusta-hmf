@@ -26,8 +26,7 @@ import numpy as np
 from jaxtyping import Array
 
 from ..als import _min_norm_solve, solve_normal_equations
-from .solvers import generic_solve
-
+from .solvers import banded_block_solve, generic_solve
 
 #: Measurements per chunk when accumulating per-category ``K × K`` sums, which bounds the
 #: ``chunk · K²`` intermediate (2¹⁸ · 12² doubles is 300 MB).
@@ -393,5 +392,212 @@ class Fourier(Basis):
         if x.size and (x.min() < lo - tol or x.max() > hi + tol):
             raise ValueError(
                 f"Coordinates must lie in the Fourier domain [{lo}, {hi}], got range "
+                f"[{x.min()}, {x.max()}]."
+            )
+
+
+def band_normal(idx: Array, vals: Array, C: Array, c: Array, n: int) -> tuple[Array, Array]:
+    """Block-banded normal equations of a basis with four non-zero functions per point.
+
+    Point ``t`` touches basis functions ``idx[t] = (b, b+1, b+2, b+3)`` with values
+    ``vals[t]`` and carries the summed ``K × K`` product ``C[t] = Σ wⱼ oⱼ oⱼᵀ`` and
+    vector ``c[t] = Σ wⱼ yⱼ oⱼ`` of its measurements. Returns ``D`` of shape
+    ``(n, 4, K, K)`` with ``D[b, d]`` the block coupling coefficients ``b`` and
+    ``b + d``, and the right-hand side ``(n, K)``, as `solvers.banded_block_solve` takes.
+    """
+    K = C.shape[-1]
+    D = jnp.zeros((n, 4, K, K), C.dtype)
+    rhs = jnp.zeros((n, K), C.dtype)
+    for a in range(4):
+        rhs = rhs + jax.ops.segment_sum(vals[:, a, None] * c, idx[:, a], num_segments=n)
+        for a2 in range(a, 4):
+            part = (vals[:, a] * vals[:, a2])[:, None, None] * C
+            D = D.at[:, a2 - a].add(jax.ops.segment_sum(part, idx[:, a], num_segments=n))
+    return D, rhs
+
+
+class LocalBound(BoundBasis):
+    """A basis with four non-zero functions at each point, bound to its coordinates.
+
+    ``idx`` and ``vals`` give, for each of ``T`` distinct coordinates, the indices
+    of the four functions that are non-zero there and their values; ``index``
+    maps each measurement to its coordinate (None when every measurement has
+    its own). Evaluation is a gather, and the least-squares step is block banded
+    (`solvers.banded_block_solve`), linear in the number of functions.
+    """
+
+    idx: Array
+    vals: Array
+    index: Array | None
+    n: int = eqx.field(static=True)
+    fast: bool = eqx.field(static=True, default=True)
+
+    @property
+    def n_coeffs(self) -> int:
+        return self.n
+
+    def _at_coords(self, coeffs: Array) -> Array:
+        return jnp.einsum("ta,tak->tk", self.vals, coeffs[self.idx])
+
+    def evaluate(self, coeffs: Array) -> Array:
+        g = self._at_coords(coeffs)
+        return g if self.index is None else g[self.index]
+
+    def adjoint(self, values: Array) -> Array:
+        if self.index is not None:
+            values = jax.ops.segment_sum(values, self.index, num_segments=self.idx.shape[0])
+        out = jnp.zeros((self.n, values.shape[1]), values.dtype)
+        for a in range(4):
+            out = out + jax.ops.segment_sum(
+                self.vals[:, a, None] * values, self.idx[:, a], num_segments=self.n
+            )
+        return out
+
+    def design_rows(self, start: int, stop: int) -> Array:
+        t = jnp.arange(start, stop) if self.index is None else self.index[start:stop]
+        rows = jnp.arange(stop - start)[:, None]
+        dense = jnp.zeros((stop - start, self.n), self.vals.dtype)
+        return dense.at[rows, self.idx[t]].add(self.vals[t])
+
+    def design(self) -> Array:
+        n_points = self.idx.shape[0] if self.index is None else self.index.shape[0]
+        return self.design_rows(0, n_points)
+
+    def solve(self, other: Array, y: Array, w: Array, other_n: int) -> Array:
+        """Block-banded least squares; the generic dense solve when ``fast`` is False."""
+        if not self.fast:
+            return super().solve(other, y, w, other_n)
+        T = self.idx.shape[0]
+        if self.index is not None:
+            C, c = segment_gram(other, y, w, self.index, T)
+            D, rhs = band_normal(self.idx, self.vals, C, c, self.n)
+        else:
+            D, rhs = self._band_normal_chunked(other, y, w)
+        return banded_block_solve(D, rhs)
+
+    def _band_normal_chunked(self, other: Array, y: Array, w: Array) -> tuple[Array, Array]:
+        """`band_normal` with one coordinate per measurement, `CHUNK` measurements at a time."""
+        n_pts, K = other.shape
+        pad = (-n_pts) % CHUNK
+        n_chunks = (n_pts + pad) // CHUNK
+
+        def chunked(x):
+            x = jnp.concatenate([x, jnp.zeros((pad,) + x.shape[1:], x.dtype)])
+            return x.reshape((n_chunks, CHUNK) + x.shape[1:])
+
+        xs = (chunked(other), chunked(y), chunked(w), chunked(self.idx), chunked(self.vals))
+
+        def body(carry, chunk):
+            o, yy, ww, ii, vv = chunk
+            C = ww[:, None, None] * o[:, :, None] * o[:, None, :]
+            D, rhs = band_normal(ii, vv, C, (ww * yy)[:, None] * o, self.n)
+            return (carry[0] + D, carry[1] + rhs), None
+
+        init = (jnp.zeros((self.n, 4, K, K), other.dtype), jnp.zeros((self.n, K), other.dtype))
+        (D, rhs), _ = jax.lax.scan(body, init, xs)
+        return D, rhs
+
+
+class BSpline(Basis):
+    """Uniform cubic B-splines on a 1-D data domain.
+
+    With ``domain = (lo, hi)`` and ``n`` functions, the knots are spaced
+    ``h = (hi − lo) / (n − 3)`` apart, and function ``b`` is the cubic B-spline
+    on the knots ``lo + (b − 3 + j) h``, ``j = 0..4``. At any point in the domain
+    exactly four functions are non-zero and they sum to one, so the model's
+    least-squares steps are block banded (`LocalBound`). The functions are
+    defined only on the domain; coordinates outside it are rejected.
+
+    Parameters
+    ----------
+    n : int
+        Number of functions (at least 4).
+    domain : (float, float)
+        The range ``(lo, hi)`` the coordinates cover.
+    fast : bool, default=True
+        Use the block-banded solve. With False the generic dense solver is
+        used: for testing on small problems only.
+    """
+
+    n: int = eqx.field(static=True)
+    domain: tuple[float, float] = eqx.field(static=True)
+    fast: bool = eqx.field(static=True, default=True)
+
+    def __check_init__(self):
+        lo, hi = self.domain
+        if not hi > lo:
+            raise ValueError(f"BSpline domain must have hi > lo, got {self.domain}.")
+        if int(self.n) < 4:
+            raise ValueError(f"BSpline needs n >= 4, got {self.n}.")
+
+    @property
+    def spacing(self) -> float:
+        """Knot spacing ``h``."""
+        return float(self.domain[1] - self.domain[0]) / (self.n - 3)
+
+    @property
+    def n_coeffs(self) -> int:
+        return self.n
+
+    def local(self, points) -> tuple[Array, Array]:
+        """Indices ``(n_points, 4)`` and values ``(n_points, 4)`` of the non-zero functions."""
+        x = jnp.asarray(points)
+        x = x.astype(x.dtype if jnp.issubdtype(x.dtype, jnp.floating) else jnp.zeros(()).dtype)
+        s = (x - self.domain[0]) / self.spacing
+        i = jnp.clip(jnp.floor(s), 0, self.n - 4)
+        u = s - i
+        u2, u3 = u * u, u * u * u
+        vals = (
+            jnp.stack(
+                [(1 - u) ** 3, 3 * u3 - 6 * u2 + 4, -3 * u3 + 3 * u2 + 3 * u + 1, u3], axis=1
+            )
+            / 6
+        )
+        idx = i.astype(jnp.int32)[:, None] + jnp.arange(4, dtype=jnp.int32)[None, :]
+        return idx, vals
+
+    def features(self, points) -> Array:
+        """The dense design matrix ``(n_points, n)`` at ``points``."""
+        idx, vals = self.local(points)
+        rows = jnp.arange(idx.shape[0])[:, None]
+        return jnp.zeros((idx.shape[0], self.n), vals.dtype).at[rows, idx].add(vals)
+
+    def bind(self, points: Array) -> LocalBound:
+        """`LocalBound`, indexed by distinct coordinate when they repeat (≤ ¼ distinct)."""
+        values, index = np.unique(np.asarray(points), return_inverse=True)
+        if 4 * values.size <= index.size:
+            idx, vals = self.local(jnp.asarray(values))
+            return LocalBound(idx, vals, jnp.asarray(index.ravel()), self.n, self.fast)
+        idx, vals = self.local(points)
+        return LocalBound(idx, vals, None, self.n, self.fast)
+
+    def gram(self) -> Array:
+        """``∫[domain] B_b B_b′ dx``, exact by 4-point Gauss–Legendre on each knot interval."""
+        nodes, weights = np.polynomial.legendre.leggauss(4)
+        h, lo = self.spacing, self.domain[0]
+        starts = lo + h * np.arange(self.n - 3)
+        x = (starts[:, None] + h * (nodes[None, :] + 1) / 2).ravel()
+        wq = np.tile(weights * h / 2, self.n - 3)
+        idx, vals = (np.asarray(a) for a in self.local(jnp.asarray(x)))
+        S = np.zeros((self.n, self.n))
+        for a in range(4):
+            for a2 in range(4):
+                np.add.at(S, (idx[:, a], idx[:, a2]), wq * vals[:, a] * vals[:, a2])
+        return jnp.asarray(S)
+
+    def domain_values(self, coeffs: Array) -> Array:
+        grid = jnp.linspace(self.domain[0], self.domain[1], 2 * self.n, dtype=coeffs.dtype)
+        idx, vals = self.local(grid)
+        return jnp.einsum("ta,tak->tk", vals, coeffs[idx])
+
+    def check_points(self, points) -> None:
+        x = np.asarray(points)
+        if x.ndim != 1:
+            raise ValueError(f"A BSpline axis needs 1-D coordinates, got shape {x.shape}.")
+        lo, hi = self.domain
+        tol = 1e-9 * (hi - lo)
+        if x.size and (x.min() < lo - tol or x.max() > hi + tol):
+            raise ValueError(
+                f"Coordinates must lie in the BSpline domain [{lo}, {hi}], got range "
                 f"[{x.min()}, {x.max()}]."
             )
