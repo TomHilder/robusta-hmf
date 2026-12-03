@@ -431,6 +431,7 @@ class LocalBound(BoundBasis):
     index: Array | None
     n: int = eqx.field(static=True)
     fast: bool = eqx.field(static=True, default=True)
+    ridge: float = eqx.field(static=True, default=0.0)
 
     @property
     def n_coeffs(self) -> int:
@@ -464,7 +465,11 @@ class LocalBound(BoundBasis):
         return self.design_rows(0, n_points)
 
     def solve(self, other: Array, y: Array, w: Array, other_n: int) -> Array:
-        """Block-banded least squares; the generic dense solve when ``fast`` is False."""
+        """Block-banded least squares; the generic dense solve when ``fast`` is False.
+
+        With ``ridge > 0``, ``ridge`` times the mean diagonal entry of the normal
+        matrix is added to its diagonal (a ridge relative to the data's weight).
+        """
         if not self.fast:
             return super().solve(other, y, w, other_n)
         T = self.idx.shape[0]
@@ -473,6 +478,10 @@ class LocalBound(BoundBasis):
             D, rhs = band_normal(self.idx, self.vals, C, c, self.n)
         else:
             D, rhs = self._band_normal_chunked(other, y, w)
+        if self.ridge:
+            K = D.shape[-1]
+            diag = jnp.diagonal(D[:, 0], axis1=-2, axis2=-1)
+            D = D.at[:, 0].add(self.ridge * jnp.mean(diag) * jnp.eye(K, dtype=D.dtype))
         return banded_block_solve(D, rhs)
 
     def _band_normal_chunked(self, other: Array, y: Array, w: Array) -> tuple[Array, Array]:
@@ -517,11 +526,17 @@ class BSpline(Basis):
     fast : bool, default=True
         Use the block-banded solve. With False the generic dense solver is
         used: for testing on small problems only.
+    ridge : float, default=0.0
+        Relative ridge of the block-banded solve (see `LocalBound.solve`). Use a
+        small value (e.g. 1e-8) when some coefficient combinations vanish at
+        every measurement: with knots on a grid of ``n − 2`` sample points, two
+        such combinations sit at the ends of the domain.
     """
 
     n: int = eqx.field(static=True)
     domain: tuple[float, float] = eqx.field(static=True)
     fast: bool = eqx.field(static=True, default=True)
+    ridge: float = eqx.field(static=True, default=0.0)
 
     def __check_init__(self):
         lo, hi = self.domain
@@ -529,6 +544,8 @@ class BSpline(Basis):
             raise ValueError(f"BSpline domain must have hi > lo, got {self.domain}.")
         if int(self.n) < 4:
             raise ValueError(f"BSpline needs n >= 4, got {self.n}.")
+        if not self.ridge >= 0:
+            raise ValueError(f"ridge must be >= 0, got {self.ridge}.")
 
     @property
     def spacing(self) -> float:
@@ -567,9 +584,10 @@ class BSpline(Basis):
         values, index = np.unique(np.asarray(points), return_inverse=True)
         if 4 * values.size <= index.size:
             idx, vals = self.local(jnp.asarray(values))
-            return LocalBound(idx, vals, jnp.asarray(index.ravel()), self.n, self.fast)
+            index = jnp.asarray(index.ravel())
+            return LocalBound(idx, vals, index, self.n, self.fast, self.ridge)
         idx, vals = self.local(points)
-        return LocalBound(idx, vals, None, self.n, self.fast)
+        return LocalBound(idx, vals, None, self.n, self.fast, self.ridge)
 
     def gram(self) -> Array:
         """``∫[domain] B_b B_b′ dx``, exact by 4-point Gauss–Legendre on each knot interval."""

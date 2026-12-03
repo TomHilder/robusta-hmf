@@ -198,3 +198,26 @@ def test_fast_fit_matches_generic_fit():
     m1 = s1.row_coeffs @ (basis.features(x) @ s1.col_coeffs).T
     m2 = s2.row_coeffs @ (basis.features(x) @ s2.col_coeffs).T
     np.testing.assert_allclose(m1, m2, rtol=1e-7, atol=1e-8)
+
+
+def test_knots_on_the_grid_reproduce_the_pixel_fit():
+    """n = M + 2 splines with knots on an M-point grid span every vector on the grid, so
+    with uniform weights the fit at the grid is the truncated SVD, as for a pixel basis."""
+    rng = np.random.default_rng(7)
+    N, M, K = 60, 25, 3
+    grid = np.linspace(*DOMAIN, M)
+    Y = rng.normal(size=(N, K)) @ rng.normal(size=(K, M)) + 0.1 * rng.normal(size=(N, M))
+    rows, cols = np.meshgrid(np.arange(N), np.arange(M), indexing="ij")
+    data = Measurements(rows.ravel(), grid[cols.ravel()], Y.ravel(), np.ones(N * M))
+    basis = BSpline(n=M + 2, domain=DOMAIN, ridge=1e-10)
+    model = FunctionalRobusta(K, Discrete(N), basis, robust=False, conv_tol=1e-10)
+    state, _ = model.fit(data, max_iter=2000)
+    assert model.fit_info.converged
+    fit = np.asarray(state.row_coeffs) @ (basis.features(jnp.asarray(grid)) @ state.col_coeffs).T
+    U, s, Vt = np.linalg.svd(Y, full_matrices=False)
+    np.testing.assert_allclose(fit, (U[:, :K] * s[:K]) @ Vt[:K], atol=1e-6)
+
+
+def test_rejects_negative_ridge():
+    with pytest.raises(ValueError, match="ridge"):
+        BSpline(n=6, domain=DOMAIN, ridge=-1.0)
