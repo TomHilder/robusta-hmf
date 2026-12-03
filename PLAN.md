@@ -21,6 +21,10 @@ retire this file.
 
 **FunctionalRobusta** (function-basis RHMF for ragged data; branch `functional-robusta`)
 - Design in `docs/functional/SPEC.md`, phases in `docs/functional/ROADMAP.md`.
+- `BSpline` + block-banded solve done (Phase 3, Phase 5 B-spline path). Its flat-layout
+  iteration is ~16× the dense pixel path per iteration on 50k × 929 (3.9 s vs 0.24 s), not
+  profiled; suspect the per-measurement row step (18.6M-row `segment_gram`) rather than the
+  banded solve.
 
 **Engineering / hardening**
 - **Switch the Gaia pipeline onto `robusta_hmf.sharded`** — `examples_paper/gaia_rvs`
@@ -79,6 +83,7 @@ Append-only. Add an entry when you do something notable.
 
 | Date | Event |
 |------|-------|
+| 2026-12-03 | FunctionalRobusta: `BSpline` basis with block-banded solve (`LocalBound`, `solvers.banded_block_solve`), relative `ridge`; on Gaia DR4 mean RVS spectra it reproduces the per-pixel fit (held-out KL equal to 3 digits) and evaluates the basis at any wavelength. |
 | 2026-11-18 | Released `v0.1.2` (docs only): documentation site at https://tomhilder.github.io/robusta-hmf (README + API reference from docstrings; MkDocs Material, deployed from `.github/workflows/docs.yml` on version tags and manual runs; PRs #16, #17). Expanded the public docstrings and turned their Sphinx roles into mkdocstrings links. |
 | 2026-11-18 | Released `v0.1.1` (docs only): corrected the defaults stated in the `Robusta.__init__` and `fit()` docstrings; refreshed PLAN.md status; moved the README TODOs into PLAN.md (they were already here). |
 | 2026-11-17 | Released `v0.1.0`, the first release since `v0.0.2` (2025-11-24): `ShardedFrame`, `score()` and `robusta_hmf.metrics`, explicit precision (`dtype=`, `PrecisionError`; importing the package no longer enables x64), and the under-determined-fit handling of PR #13. Breaking changes are listed in the GitHub release notes. Hogg's email and Andrew R. Casey added to the package authors; `pandas` moved from the core dependencies to the `examples` group. |

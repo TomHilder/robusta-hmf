@@ -47,9 +47,21 @@ the resample-then-`Robusta` baseline.
 
 ## Phase 3: a sparse basis (genericity check)
 
-- [ ] `BSpline` basis through the same interface, generic solver only
-- [ ] Same toy as Phase 2, unchanged apart from the basis argument
-- [ ] Review: did anything in the loop, state or API need to know the basis? Fix it if so.
+- [x] `BSpline` basis through the same interface (uniform cubic; `LocalBound`: four non-zero
+      functions per point, gathers for evaluate/adjoint; exact Gram by Gauss–Legendre)
+- [x] Tests in the Phase 2 style (`tests/test_functional_bspline.py`): values against scipy,
+      adjoint, Gram, banded vs generic solve, ragged recovery, knots-on-grid = truncated SVD
+- [x] Review: nothing in the loop, state or API needed to know the basis; the only addition
+      is an optional relative `ridge` on the banded solve for coefficient combinations that
+      vanish at every measurement (knots on an M-point grid with n = M + 2 have two, at the
+      ends). Knots that drift against a sample grid make the Nyquist combination invisible
+      where samples fall halfway between knots, and the fit diverges: put knots on the grid.
+
+Real-data check (2026-12-03, Gaia DR4 mean RVS spectra, `gaia-relay-2026`
+`scripts/fit_bspline.py`, `figures/dr4cmd_bs_vs_pix/`): 931 cubic B-splines with knots on the
+929 pixel centres, 50k stars, K = 24, Q = 6, reproduce the per-pixel `Robusta` fit: held-out
+KL 1.488e-5 vs 1.489e-5, principal angles ≤ 1.1°, the same flagged stars (430 vs 429), 91
+iterations in 354 s (float64, A6000) vs 22 s for the pixel fit.
 
 **Exit:** two basis families run through identical engine code.
 
@@ -68,7 +80,8 @@ tested.
 - [ ] Reusable NUFFT plans in `bind`, once jax-finufft exposes them (separate jax-finufft PR)
 - [ ] Fourier fast path: Toeplitz normal-matrix blocks from type-1 NUFFTs; dense or
       `jax.scipy.sparse.linalg.cg`
-- [ ] B-spline fast path: block-banded direct solve
+- [x] B-spline fast path: block-banded direct solve (`solvers.banded_block_solve`: knots grouped
+      in threes → block tridiagonal in 3K × 3K blocks, block Thomas in two scans; linear in n)
 - [ ] Benchmarks against the generic path, on problems of increasing size
 
 **Exit:** fast paths match the generic solver, and ragged problems at survey scale
