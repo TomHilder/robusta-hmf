@@ -21,10 +21,17 @@ retire this file.
 
 **FunctionalRobusta** (function-basis RHMF for ragged data; branch `functional-robusta`)
 - Design in `docs/functional/SPEC.md`, phases in `docs/functional/ROADMAP.md`.
-- `BSpline` + block-banded solve done (Phase 3, Phase 5 B-spline path). Its flat-layout
-  iteration is ~16× the dense pixel path per iteration on 50k × 929 (3.9 s vs 0.24 s), not
-  profiled; suspect the per-measurement row step (18.6M-row `segment_gram`) rather than the
-  banded solve.
+- `BSpline` + block-banded solve done (Phase 3, Phase 5 B-spline path). Profiled
+  (2026-12-17, `docs/functional/checks/profile_bspline1d.py`, 5k × 929, K = 10, Mac CPU): the
+  row and column steps' scatter-add `segment_gram` dominated (0.13 + 0.15 s vs 4 ms each on
+  the pixel path); gathering by a `segment_table` + batched matmul cut an iteration from 0.29
+  to 0.11 s (still ~9× the pixel path: the gathers of an (n, K) array remain).
+- `BSpline2D` (branch `bspline-2d`, PR #19): box-integrated tensor-product B-splines for a 2-D
+  PSF. Gaia scale (4,221 functions, P = 7 × 7, K = 10), Mac CPU, per iteration: 14 s at 1e6
+  measurements (assembly 5.2 s, block solve 8.8 s), 40 s at 1e7 (assembly 30 s). Open: skip
+  empty cells in the assembly (padding ~2.9× when the knot domain is larger than the data),
+  Cholesky instead of LU in the block solve, memory (peak RSS ~19 GB), a matrix-free CG
+  option if the solve dominates on GPU.
 
 **Engineering / hardening**
 - **Switch the Gaia pipeline onto `robusta_hmf.sharded`** — `examples_paper/gaia_rvs`
@@ -83,6 +90,7 @@ Append-only. Add an entry when you do something notable.
 
 | Date | Event |
 |------|-------|
+| 2026-12-17 | FunctionalRobusta: `BSpline2D` (tensor-product cubic B-splines on 2-D column coordinates, optional exact box means per axis, fixed or per measurement), block-tridiagonal column solve over lines of axis 0 (`banded_block_solve` generalised to any bandwidth); PSF-like toy recovers core/shift/halo and down-weights a faint companion. Per-segment sums via `segment_table` (gather + batched matmul), 2.5× faster 1-D B-spline iterations. Branch `bspline-2d`, PR #19. |
 | 2026-12-03 | FunctionalRobusta: `BSpline` basis with block-banded solve (`LocalBound`, `solvers.banded_block_solve`), relative `ridge`; on Gaia DR4 mean RVS spectra it reproduces the per-pixel fit (held-out KL equal to 3 digits) and evaluates the basis at any wavelength. |
 | 2026-11-18 | Released `v0.1.2` (docs only): documentation site at https://tomhilder.github.io/robusta-hmf (README + API reference from docstrings; MkDocs Material, deployed from `.github/workflows/docs.yml` on version tags and manual runs; PRs #16, #17). Expanded the public docstrings and turned their Sphinx roles into mkdocstrings links. |
 | 2026-11-18 | Released `v0.1.1` (docs only): corrected the defaults stated in the `Robusta.__init__` and `fit()` docstrings; refreshed PLAN.md status; moved the README TODOs into PLAN.md (they were already here). |

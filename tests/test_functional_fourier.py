@@ -185,6 +185,28 @@ def test_chunked_segment_gram_matches_single_pass(monkeypatch):
     np.testing.assert_allclose(b2, b1, rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.parametrize("chunk", [10_000, 64])
+def test_segment_table_gram_matches_scatter(monkeypatch, chunk):
+    """The gathered (table) path gives the scatter-add sums, also with an empty segment."""
+    rng = np.random.default_rng(14)
+    n, K, S = 1000, 3, 8
+    other = jnp.asarray(rng.normal(size=(n, K)))
+    y, w = jnp.asarray(rng.normal(size=n)), jnp.asarray(rng.uniform(size=n))
+    seg = rng.integers(0, S - 1, size=n)  # segment S - 1 stays empty
+    M1, b1 = bases_module.segment_gram(other, y, w, jnp.asarray(seg), S)
+    table = bases_module.segment_table(seg, S)
+    assert table is not None
+    monkeypatch.setattr(bases_module, "CHUNK", chunk)
+    M2, b2 = bases_module.segment_gram(other, y, w, jnp.asarray(seg), S, table)
+    np.testing.assert_allclose(M2, M1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(b2, b1, rtol=1e-12, atol=1e-12)
+
+
+def test_segment_table_refuses_unequal_segments():
+    seg = np.concatenate([np.zeros(1000, int), np.arange(1, 50)])
+    assert bases_module.segment_table(seg, 50) is None
+
+
 def test_fit_with_repeated_coordinates_recovers_functions(monkeypatch):
     """Ragged rows on a shared coordinate grid: the indexed path, chunked, recovers the truth."""
     monkeypatch.setattr(bases_module, "CHUNK", 256)

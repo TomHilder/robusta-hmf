@@ -18,6 +18,12 @@ from .measurements import Measurements, sanitise_measurements
 from .state import FunctionalState
 
 
+def design_chunk(n_coeffs: int) -> int:
+    """Measurements per block of dense design rows: `CHUNK`, or fewer for large bases so a
+    block holds at most 2²⁵ entries."""
+    return max(1, min(CHUNK, 2**25 // n_coeffs))
+
+
 class FunctionalRobusta:
     """Robust heteroskedastic factorisation with a basis of functions on each axis.
 
@@ -248,8 +254,9 @@ class FunctionalRobusta:
         y = jnp.where(data.w > 0, data.y, 0.0)
         n_rows = self.row_basis.n_coeffs
         D = jnp.zeros((n_rows, col_op.n_coeffs), self.dtype)
-        for start in range(0, data.n, CHUNK):  # never the whole (n_points, n_coeffs) design
-            stop = min(start + CHUNK, data.n)
+        step = design_chunk(col_op.n_coeffs)
+        for start in range(0, data.n, step):  # never the whole (n_points, n_coeffs) design
+            stop = min(start + step, data.n)
             D = D + jax.ops.segment_sum(
                 y[start:stop, None] * col_op.design_rows(start, stop),
                 data.row[start:stop],
@@ -272,9 +279,10 @@ class FunctionalRobusta:
         n_rows = self.row_basis.n_coeffs
         bounds = np.searchsorted(rows, np.arange(n_rows + 1))
         D = np.zeros((n_rows, col_op.n_coeffs))
+        step = design_chunk(col_op.n_coeffs)
         r = 0
         while r < n_rows:  # blocks of whole rows, about CHUNK measurements each
-            r_end = max(int(np.searchsorted(bounds, bounds[r] + CHUNK, side="right")) - 1, r + 1)
+            r_end = max(int(np.searchsorted(bounds, bounds[r] + step, side="right")) - 1, r + 1)
             r_end = min(r_end, n_rows)
             start, stop = int(bounds[r]), int(bounds[r_end])
             Phi = np.asarray(col_op.design_rows(start, stop)) if stop > start else None

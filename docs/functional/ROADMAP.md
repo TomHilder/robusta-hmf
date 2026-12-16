@@ -83,6 +83,15 @@ tested.
 - [x] B-spline fast path: block-banded direct solve (`solvers.banded_block_solve`: knots grouped
       in threes → block tridiagonal in 3K × 3K blocks, block Thomas in two scans; linear in n)
 - [ ] Benchmarks against the generic path, on problems of increasing size
+- [x] Per-segment ``K × K`` sums by gather + batched matmul (`segment_table`), replacing
+      scatter-adds where segments are about equal: 1-D B-spline iteration 0.29 → 0.11 s
+      (5k × 929, K = 10, Mac CPU; `checks/profile_bspline1d.py`)
+- [x] `BSpline2D`: tensor-product cubic B-splines on 2-D coordinates, exact box means
+      (closed-form antiderivative; ``4 + ceil(w/h)`` non-zero functions per axis), assembly
+      by anchor cell (batched matmuls), block-tridiagonal solve over lines of axis 0; tests
+      against the dense solve and a ragged PSF toy (`checks/psf_toy.py`). Mac CPU at Gaia scale
+      (4,221 functions, K = 10, `checks/time_bspline2d.py`): 14 s / iteration at 1e6
+      measurements, 40 s at 1e7
 
 **Exit:** fast paths match the generic solver, and ragged problems at survey scale
 (N ~ 10⁵–10⁶) are practical.

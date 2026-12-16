@@ -33,14 +33,68 @@ from .solvers import banded_block_solve, generic_solve
 CHUNK = 2**18
 
 
-def segment_gram(other: Array, y: Array, w: Array, segments: Array, n_segments: int):
-    """Per-segment ``Σ wⱼ oⱼ oⱼᵀ`` and ``Σ wⱼ yⱼ oⱼ``, accumulated in chunks of measurements.
+#: Largest padding overhead (padded slots / measurements) for which `segment_table` builds a
+#: table; beyond it the scatter-add path of `segment_gram` is used.
+MAX_PAD = 2.0
+
+
+def segment_table(segments, n_segments: int, max_pad: float = MAX_PAD) -> Array | None:
+    """Measurement indices grouped by segment, as a padded ``(n_segments, L)`` table.
+
+    Row ``s`` lists the measurements of segment ``s`` (in their original order), padded with
+    the out-of-range index ``n`` up to the largest segment's length ``L``. With it, per-segment
+    sums become a gather and a batched matrix product, which is several times faster than a
+    scatter-add. Returns None when the padding would exceed ``max_pad`` times the number of
+    measurements (very unequal segments). Built once per fit, on the host.
+    """
+    seg = np.asarray(segments).ravel()
+    n = seg.size
+    counts = np.bincount(seg, minlength=n_segments)
+    L = int(counts.max()) if n else 0
+    if n == 0 or n_segments * L > max_pad * n:
+        return None
+    order = np.argsort(seg, kind="stable")
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    slot = np.arange(n) - np.repeat(starts, counts)
+    table = np.full((n_segments, L), n, dtype=np.int32)
+    table[seg[order], slot] = order
+    return jnp.asarray(table)
+
+
+def _gathered_gram(other: Array, y: Array, w: Array, table: Array):
+    """`segment_gram` through a `segment_table`, in chunks of whole segments."""
+    S, L = table.shape
+    K = other.shape[1]
+
+    def partial(rows):
+        o = other.at[rows].get(mode="fill", fill_value=0)
+        ww = w.at[rows].get(mode="fill", fill_value=0)
+        wy = ww * y.at[rows].get(mode="fill", fill_value=0)
+        M = jnp.einsum("slk,slm->skm", ww[..., None] * o, o)
+        b = jnp.einsum("sl,slk->sk", wy, o)
+        return M, b
+
+    per = max(1, CHUNK // max(L, 1))
+    if S <= per:
+        return partial(table)
+    pad = (-S) % per
+    n = other.shape[0]
+    t = jnp.concatenate([table, jnp.full((pad, L), n, table.dtype)]).reshape(-1, per, L)
+    M, b = jax.lax.map(partial, t)
+    return M.reshape(-1, K, K)[:S], b.reshape(-1, K)[:S]
+
+
+def segment_gram(other: Array, y: Array, w: Array, segments: Array, n_segments: int, table=None):
+    """Per-segment ``Σ wⱼ oⱼ oⱼᵀ`` and ``Σ wⱼ yⱼ oⱼ``.
 
     Returns ``M`` of shape ``(n_segments, K, K)`` and ``b`` of shape ``(n_segments, K)``.
-    With at most `CHUNK` measurements this is a single segment sum; beyond that the
-    measurements are processed `CHUNK` at a time so the ``(chunk, K, K)`` intermediate
-    stays bounded.
+    With a `segment_table` for ``segments`` the sums are a gather and batched matrix
+    products, in chunks of about `CHUNK` measurements. Without one they are scatter-adds:
+    with at most `CHUNK` measurements a single segment sum, beyond that `CHUNK`
+    measurements at a time so the ``(chunk, K, K)`` intermediate stays bounded.
     """
+    if table is not None:
+        return _gathered_gram(other, y, w, table)
     n, K = other.shape
 
     def partial(o, yy, ww, seg):
@@ -151,6 +205,7 @@ class IndexedBound(BoundBasis):
 
     Phi: Array
     index: Array
+    table: Array | None = None
 
     @property
     def n_coeffs(self) -> int:
@@ -178,7 +233,7 @@ class IndexedBound(BoundBasis):
         """
         T, B = self.Phi.shape
         K = other.shape[1]
-        C, c = segment_gram(other, y, w, self.index, T)
+        C, c = segment_gram(other, y, w, self.index, T, self.table)
         M = jnp.einsum("tb,tc,tkl->bkcl", self.Phi, self.Phi, C).reshape(B * K, B * K)
         rhs = jnp.einsum("tb,tk->bk", self.Phi, c).reshape(B * K)
         return _min_norm_solve(M, rhs).reshape(B, K)
@@ -221,6 +276,7 @@ class DiscreteBound(BoundBasis):
     points: Array
     n: int = eqx.field(static=True)
     fast: bool = eqx.field(static=True, default=True)
+    table: Array | None = None
 
     @property
     def n_coeffs(self) -> int:
@@ -235,7 +291,7 @@ class DiscreteBound(BoundBasis):
     def solve(self, other: Array, y: Array, w: Array, other_n: int) -> Array:
         if not self.fast:
             return super().solve(other, y, w, other_n)
-        M, b = segment_gram(other, y, w, self.points, self.n)
+        M, b = segment_gram(other, y, w, self.points, self.n, self.table)
         return solve_normal_equations(M, b, None, n_obs=other_n)
 
 
@@ -268,7 +324,8 @@ class Discrete(Basis):
         return self.n
 
     def bind(self, points: Array) -> DiscreteBound:
-        return DiscreteBound(jnp.asarray(points), self.n, self.fast)
+        points = jnp.asarray(points)
+        return DiscreteBound(points, self.n, self.fast, segment_table(points, self.n))
 
     def gram(self) -> None:
         return None
@@ -354,7 +411,12 @@ class Fourier(Basis):
         """Dense design, or `IndexedBound` when the coordinates repeat (≤ ¼ distinct)."""
         values, index = np.unique(np.asarray(points), return_inverse=True)
         if 4 * values.size <= index.size:
-            return IndexedBound(self.features(jnp.asarray(values)), jnp.asarray(index.ravel()))
+            index = index.ravel()
+            return IndexedBound(
+                self.features(jnp.asarray(values)),
+                jnp.asarray(index),
+                segment_table(index, values.size),
+            )
         return DenseBound(self.features(points))
 
     def gram(self) -> Array:
@@ -422,7 +484,8 @@ class LocalBound(BoundBasis):
     ``idx`` and ``vals`` give, for each of ``T`` distinct coordinates, the indices
     of the four functions that are non-zero there and their values; ``index``
     maps each measurement to its coordinate (None when every measurement has
-    its own). Evaluation is a gather, and the least-squares step is block banded
+    its own), and ``table`` is its `segment_table`. Evaluation is a gather, and
+    the least-squares step is block banded
     (`solvers.banded_block_solve`), linear in the number of functions.
     """
 
@@ -432,6 +495,7 @@ class LocalBound(BoundBasis):
     n: int = eqx.field(static=True)
     fast: bool = eqx.field(static=True, default=True)
     ridge: float = eqx.field(static=True, default=0.0)
+    table: Array | None = None
 
     @property
     def n_coeffs(self) -> int:
@@ -474,7 +538,7 @@ class LocalBound(BoundBasis):
             return super().solve(other, y, w, other_n)
         T = self.idx.shape[0]
         if self.index is not None:
-            C, c = segment_gram(other, y, w, self.index, T)
+            C, c = segment_gram(other, y, w, self.index, T, self.table)
             D, rhs = band_normal(self.idx, self.vals, C, c, self.n)
         else:
             D, rhs = self._band_normal_chunked(other, y, w)
@@ -584,8 +648,9 @@ class BSpline(Basis):
         values, index = np.unique(np.asarray(points), return_inverse=True)
         if 4 * values.size <= index.size:
             idx, vals = self.local(jnp.asarray(values))
-            index = jnp.asarray(index.ravel())
-            return LocalBound(idx, vals, index, self.n, self.fast, self.ridge)
+            index = index.ravel()
+            table = segment_table(index, values.size)
+            return LocalBound(idx, vals, jnp.asarray(index), self.n, self.fast, self.ridge, table)
         idx, vals = self.local(points)
         return LocalBound(idx, vals, None, self.n, self.fast, self.ridge)
 
