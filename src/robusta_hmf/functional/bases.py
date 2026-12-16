@@ -38,20 +38,20 @@ CHUNK = 2**18
 MAX_PAD = 2.0
 
 
-def segment_table(segments, n_segments: int) -> Array | None:
+def segment_table(segments, n_segments: int, max_pad: float = MAX_PAD) -> Array | None:
     """Measurement indices grouped by segment, as a padded ``(n_segments, L)`` table.
 
     Row ``s`` lists the measurements of segment ``s`` (in their original order), padded with
     the out-of-range index ``n`` up to the largest segment's length ``L``. With it, per-segment
     sums become a gather and a batched matrix product, which is several times faster than a
-    scatter-add. Returns None when the padding would exceed `MAX_PAD` times the number of
+    scatter-add. Returns None when the padding would exceed ``max_pad`` times the number of
     measurements (very unequal segments). Built once per fit, on the host.
     """
     seg = np.asarray(segments).ravel()
     n = seg.size
     counts = np.bincount(seg, minlength=n_segments)
     L = int(counts.max()) if n else 0
-    if n == 0 or n_segments * L > MAX_PAD * n:
+    if n == 0 or n_segments * L > max_pad * n:
         return None
     order = np.argsort(seg, kind="stable")
     starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
