@@ -12,6 +12,9 @@ from scipy.interpolate import BSpline as ScipyBSpline
 from robusta_hmf.functional import (
     BSpline,
     BSpline2D,
+    Discrete,
+    FunctionalRobusta,
+    Measurements,
     bspline2d,
 )
 from robusta_hmf.functional.bspline2d import cardinal_cubic, cardinal_cubic_integral
@@ -136,3 +139,105 @@ def test_block_solve_matches_generic(box, monkeypatch):
     np.testing.assert_allclose(fast, slow, rtol=0, atol=1e-6 * scale)
     fit = jnp.sum(other * op.evaluate(fast), 1)
     np.testing.assert_allclose(fit, jnp.sum(other * op.evaluate(slow), 1), atol=1e-9)
+
+
+# ----------------------------
+# A ragged PSF-like toy
+# ----------------------------
+PIX = (58.9, 176.8)  # pixel size (u, v)
+WIN = (18, 12)  # window size in pixels
+TOY_DOMAIN = ((-600.0, 600.0), (-1200.0, 1200.0))
+COMPANION = (250.0, 500.0)  # offset of the faint companion from the star
+
+
+def toy_functions(u, v):
+    """Three true functions: a core, its u-derivative (a centroid shift), a broad halo."""
+    core = np.exp(-0.5 * ((u / 50) ** 2 + (v / 150) ** 2))
+    shift = -(u / 50) * core
+    halo = (1 + (u / 150) ** 2 + (v / 400) ** 2) ** -1.5
+    return np.stack([core, shift, halo], axis=-1)
+
+
+def pixel_means(u, v, f=toy_functions, order=6):
+    """Mean of ``f`` over pixels centred at ``(u, v)``, by Gauss–Legendre quadrature."""
+    nodes, weights = np.polynomial.legendre.leggauss(order)
+    du, dv = nodes * PIX[0] / 2, nodes * PIX[1] / 2
+    out = 0.0
+    for i in range(order):
+        for j in range(order):
+            out = out + weights[i] * weights[j] * f(u + du[i], v + dv[j])
+    return out / 4
+
+
+def psf_toy(n_windows=400, companion_frac=0.1, seed=0):
+    """Windows of 18 × 12 pixels around stars at random sub-pixel phases.
+
+    Pixel values are pixel means of ``Σₖ aₖ gₖ`` (fluxes over two decades), with
+    Poisson-like noise (variance model + 10²). A fraction of the windows holds a faint
+    companion (2% of the star's core flux) at `COMPANION`. Returns the measurements, the
+    true row amplitudes, and a mask of the samples where the companion adds more than 5σ.
+    """
+    rng = np.random.default_rng(seed)
+    iu = (np.arange(WIN[0]) - (WIN[0] - 1) / 2) * PIX[0]
+    iv = (np.arange(WIN[1]) - (WIN[1] - 1) / 2) * PIX[1]
+    gu, gv = (g.ravel() for g in np.meshgrid(iu, iv, indexing="ij"))
+    phase = rng.uniform(-0.5, 0.5, size=(n_windows, 2)) * PIX
+    u = (gu[None] - phase[:, :1]).ravel()
+    v = (gv[None] - phase[:, 1:]).ravel()
+    rows = np.repeat(np.arange(n_windows), gu.size)
+    flux = 10 ** rng.uniform(3, 5, size=n_windows)
+    A = flux[:, None] * np.stack(
+        [
+            np.ones(n_windows),
+            np.clip(rng.normal(0, 0.2, n_windows), -0.5, 0.5),
+            rng.uniform(0.02, 0.1, n_windows),
+        ],
+        axis=1,
+    )
+    clean = np.sum(A[rows] * pixel_means(u, v), axis=1)
+    has_comp = rng.uniform(size=n_windows) < companion_frac
+    comp = 0.02 * flux[rows] * has_comp[rows] * pixel_means(u, v, comp_f)[:, 0]
+    var = np.maximum(clean, 0) + comp + 100.0
+    y = clean + comp + np.sqrt(var) * rng.normal(size=u.size)
+    data = Measurements(
+        jnp.asarray(rows), jnp.asarray(np.stack([u, v], 1)), jnp.asarray(y), jnp.asarray(1 / var)
+    )
+    return data, A, comp > 5 * np.sqrt(var)
+
+
+def comp_f(u, v):
+    return toy_functions(u - COMPANION[0], v - COMPANION[1])[..., :1]
+
+
+def toy_fit(data, n_windows, **kw):
+    hu, hv = 40.0, 120.0
+    n = tuple(round((hi - lo) / h) + 3 for (lo, hi), h in zip(TOY_DOMAIN, (hu, hv)))
+    basis = BSpline2D(n=n, domain=TOY_DOMAIN, box=PIX, ridge=1e-8)
+    model = FunctionalRobusta(
+        rank=3, row_basis=Discrete(n_windows), col_basis=basis, robust_scale=3.0, **kw
+    )
+    model.fit(data, max_iter=300)
+    return model, basis
+
+
+def principal_angles_deg(X, Y):
+    qx, _ = np.linalg.qr(X)
+    qy, _ = np.linalg.qr(Y)
+    s = np.clip(np.linalg.svd(qx.T @ qy, compute_uv=False), -1, 1)
+    return np.degrees(np.arccos(s))
+
+
+def test_psf_toy_recovers_functions_and_flags_companion():
+    n_windows = 400
+    data, _, comp_mask = psf_toy(n_windows)
+    model, basis = toy_fit(data, n_windows)
+    gu, gv = np.meshgrid(np.linspace(-500, 500, 81), np.linspace(-1000, 1000, 81), indexing="ij")
+    grid = np.stack([gu.ravel(), gv.ravel()], 1)
+    truth = toy_functions(grid[:, 0], grid[:, 1])
+    fit = np.asarray(basis.point_values(model.state.col_coeffs, jnp.asarray(grid)))
+    angles = principal_angles_deg(truth, fit)  # the halo direction is noise-limited
+    assert angles[:2].max() < 2.0 and angles[2] < 8.0
+    rw = np.asarray(model.robust_weights(data))
+    assert comp_mask.sum() > 20
+    assert np.median(rw[comp_mask]) < 0.3
+    assert np.median(rw[~comp_mask]) > 0.9
